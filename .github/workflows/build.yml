@@ -3,6 +3,9 @@
 # 虚拟机固定为 xcode-27（arm64，macOS 27）。Xcode 按绝对路径选用 27.1，不跟镜像里「最新」的 27.x 漂移。
 name: Build
 
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
   pull_request:
@@ -26,7 +29,8 @@ jobs:
       - name: 记录作业开始时间
         run: date +%s > "$RUNNER_TEMP/job-start-epoch"
 
-      - uses: actions/checkout@v4
+      # actions/checkout v7.0.1 (node24)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: 选择 Xcode 27.1
         run: |
@@ -64,14 +68,13 @@ jobs:
 
       - name: 缓存 Swift 包
         id: spm-cache
-        uses: actions/cache@v4
+        # actions/cache v6.1.0 (node24)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           # 与 xcodebuild -derivedDataPath build 下的 SourcePackages 对齐。
-          # 旧缓存指向 ~/Library/Developer/Xcode/DerivedData，设备构建用不到。
+          # 只接受完整 key。不设 restore-keys，避免锁文件变化后仍恢复旧的约 3GB 缓存。
           path: build/SourcePackages
           key: spm-xcode-27.1-${{ hashFiles('project.yml', 'ci/Package.resolved') }}
-          restore-keys: |
-            spm-xcode-27.1-
 
       - name: 按锁文件解析依赖
         run: |
@@ -124,14 +127,17 @@ jobs:
           echo $(( $(date +%s) - start )) > "$RUNNER_TEMP/device-build-seconds"
           grep -E "error:|BUILD (SUCCEEDED|FAILED)" build-device.log | sort -u || true
           [[ "$status" -eq 0 ]] || exit "$status"
+          app_path=build/Build/Products/Release-iphoneos/NewBi.app
+          find "$app_path" -type f -exec stat -f%z {} + | awk '{s+=$1} END {print s+0}' > "$RUNNER_TEMP/app-bytes.txt"
           mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/NewBi.app Payload/
+          cp -R "$app_path" Payload/
           zip -qry NewBi-unsigned.ipa Payload
           stat -f%z NewBi-unsigned.ipa > "$RUNNER_TEMP/ipa-bytes.txt"
 
       - name: 上传 ipa
         if: success()
-        uses: actions/upload-artifact@v4
+        # actions/upload-artifact v7.0.2 (node24)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: NewBi-unsigned-ipa
           path: NewBi-unsigned.ipa
@@ -139,7 +145,8 @@ jobs:
 
       - name: 上传编译日志
         if: always() && !cancelled()
-        uses: actions/upload-artifact@v4
+        # actions/upload-artifact v7.0.2 (node24)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: build-logs
           path: |
@@ -170,12 +177,17 @@ jobs:
           simulator_seconds=$(read_optional "$RUNNER_TEMP/simulator-build-seconds")
           device_seconds=$(read_optional "$RUNNER_TEMP/device-build-seconds")
           ipa_bytes=$(read_optional "$RUNNER_TEMP/ipa-bytes.txt")
-          if [[ -n "$ipa_bytes" ]]; then
-            ipa_mib=$(awk -v b="$ipa_bytes" 'BEGIN { printf "%.2f MiB", b/1024/1024 }')
-            ipa_line="${ipa_mib} (${ipa_bytes} bytes)"
-          else
-            ipa_line="n/a"
-          fi
+          app_bytes=$(read_optional "$RUNNER_TEMP/app-bytes.txt")
+          format_size() {
+            local bytes="$1"
+            if [[ -z "$bytes" ]]; then
+              echo "n/a"
+              return
+            fi
+            awk -v b="$bytes" 'BEGIN { printf "%.2f MiB (%d bytes)", b/1024/1024, b }'
+          }
+          ipa_line=$(format_size "$ipa_bytes")
+          app_line=$(format_size "$app_bytes")
           xcode_version=$(read_optional "$RUNNER_TEMP/xcode-version.txt")
           swift_version=$(read_optional "$RUNNER_TEMP/swift-version.txt")
           cache_hit='${{ steps.spm-cache.outputs.cache-hit }}'
@@ -190,8 +202,11 @@ jobs:
             echo "simulator_build: $(fmt_duration "$simulator_seconds")"
             echo "device_build_seconds: ${device_seconds:-n/a}"
             echo "device_build: $(fmt_duration "$device_seconds")"
+            echo "device_build_note: runs after the simulator build in the same job and reuses derived data, so this is a warm build, not a cold-build time"
             echo "ipa_bytes: ${ipa_bytes:-n/a}"
             echo "ipa_size: ${ipa_line}"
+            echo "app_bytes: ${app_bytes:-n/a}"
+            echo "app_size: ${app_line}"
             echo "simulator_result: ${{ steps.simulator.outcome }}"
             echo "device_result: ${{ steps.device.outcome }}"
             echo "xcode_version:"
@@ -210,10 +225,13 @@ jobs:
             echo "| SPM cache hit | \`${cache_hit:-false}\` |"
             echo "| Job elapsed | $(fmt_duration "$elapsed") |"
             echo "| Simulator build | $(fmt_duration "$simulator_seconds") |"
-            echo "| Device build | $(fmt_duration "$device_seconds") |"
+            echo "| Device build (warm, after simulator) | $(fmt_duration "$device_seconds") |"
             echo "| Unsigned IPA | ${ipa_line} |"
+            echo "| Uncompressed .app | ${app_line} |"
             echo "| Simulator result | ${{ steps.simulator.outcome }} |"
             echo "| Device result | ${{ steps.device.outcome }} |"
+            echo ""
+            echo "The device build runs after the simulator build in the same job and reuses \`-derivedDataPath build\` (including SourcePackages). Its time is a warm build, not a cold-build number."
             echo ""
             echo "### xcodebuild -version"
             echo ""
@@ -230,7 +248,8 @@ jobs:
 
       - name: 上传构建基线
         if: always() && !cancelled()
-        uses: actions/upload-artifact@v4
+        # actions/upload-artifact v7.0.2 (node24)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: build-baseline
           path: build-baseline.txt
