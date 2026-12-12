@@ -9,7 +9,7 @@ import UIKit
 /// - `progress` 1 = 铺满的视频页，0 = 收在锚点（卡片封面 / 胶囊）；
 /// - 容器的矩形、圆角、背景（页面底色 ⇄ 玻璃）、页面内容和胶囊内容的透明度都是它的函数；
 /// - 画面是同一个播放器视图，从页面顶部的播放区连续移动到胶囊左边的小画面，不重建、不黑屏；
-/// - 侧滑 / 下拉时页面跟手缩小，松手后从手指的位置接着收进胶囊或卡片。
+/// - 从左边缘右滑时页面跟手缩小，松手后从手指的位置接着收进胶囊或卡片。
 @MainActor
 @Observable
 final class VideoStage {
@@ -32,7 +32,28 @@ final class VideoStage {
         static let zero = Drag()
     }
 
-    enum DragKind { case edge, down }
+    /// 只跟踪尚未提交的页面交互。松手确认收起后，失活事件不能撤销它。
+    enum PageDrag: Equatable {
+        case idle, dragging, returning
+
+        mutating func begin() -> Bool {
+            guard self != .dragging else { return false }
+            self = .dragging
+            return true
+        }
+
+        mutating func finish(commit: Bool) -> Bool {
+            guard self == .dragging else { return false }
+            self = commit ? .idle : .returning
+            return true
+        }
+
+        mutating func interrupt() -> Bool {
+            guard self != .idle else { return false }
+            self = .idle
+            return true
+        }
+    }
 
     private(set) var model: VideoDetailModel?
     private(set) var progress: CGFloat = 0
@@ -70,7 +91,8 @@ final class VideoStage {
     /// 在视频页里点相关推荐：原地换视频，返回键先回到上一个
     @ObservationIgnored private var history: [VideoCard] = []
     @ObservationIgnored private var generation = 0
-    @ObservationIgnored private var dragKind: DragKind?
+    @ObservationIgnored private var pageDrag = PageDrag.idle
+    @ObservationIgnored private var sceneActive = true
     @ObservationIgnored private var miniAxis: Axis?
     /// 舞台的尺寸（整屏），StageView 布局时写入
     @ObservationIgnored var canvasSize = CGSize(width: 393, height: 852)
@@ -173,7 +195,7 @@ final class VideoStage {
             anchor = .none
             hiddenSource = nil
         }
-        dragKind = nil
+        pageDrag = .idle
         model.player.isMinimized = true
         animate(Motion.stageClose) { progress = 0 } done: { [weak self] in
             guard let self else { return }
@@ -197,6 +219,7 @@ final class VideoStage {
     /// 关掉胶囊：淡出后释放播放器
     func close(towards direction: CGFloat = 0) {
         guard model != nil, !isClosing else { return }
+        pageDrag = .idle
         isClosing = true
         miniAxis = nil
         animate(Motion.component) {
@@ -225,7 +248,7 @@ final class VideoStage {
         fade = 1
         miniShift = 0
         if isFullscreen { setFullscreen(nil) }
-        dragKind = nil
+        pageDrag = .idle
         miniAxis = nil
         BackGesture.shared.isBlocked = false
     }
@@ -259,41 +282,46 @@ final class VideoStage {
 
     // MARK: 跟手
 
-    var canDragPage: Bool { model != nil && !isMinimized && !isAnimating && !isFullscreen }
+    var canDragPage: Bool { sceneActive && model != nil && !isMinimized && !isAnimating && !isClosing && !isFullscreen }
 
-    /// 左边缘右滑 / 在画面上下拉：页面跟手缩小
-    func pageDragChanged(_ translation: CGSize, kind: DragKind) {
-        guard canDragPage || dragKind != nil, model != nil else { return }
-        if let dragKind, dragKind != kind { return }
-        if dragKind == nil {
-            dragKind = kind
-            generation += 1 // 打断还在回弹的上一次
-            isAnimating = false
-            // 拖动中画面留在页面里、跟着页面一起缩放（这时换走手指下的画面视图，UIKit 会取消这次触摸）；
-            // 松手收起时才交给舞台
-        }
-        let size = canvasSize
-        switch kind {
-        case .edge:
-            let f = min(max(translation.width / size.width, 0), 1)
-            drag = Drag(scale: 1 - 0.3 * f, offset: CGSize(width: max(translation.width, 0) * 0.55, height: translation.height * 0.25))
-        case .down:
-            let f = min(max(translation.height / size.height, 0), 1)
-            drag = Drag(scale: 1 - 0.45 * f, offset: CGSize(width: translation.width * 0.45, height: max(translation.height, 0) * 0.6))
-        }
+    /// 只允许真正的起手事件开启交互，失活后迟到的 changed 不能重启已取消的拖动。
+    func pageDragBegan() {
+        guard canDragPage, pageDrag.begin() else { return }
+        generation += 1 // 打断还在回弹的上一次
     }
 
-    func pageDragEnded(_ translation: CGSize, velocity: CGSize, kind: DragKind) {
-        guard dragKind == kind else { return }
-        dragKind = nil
-        let commit = switch kind {
-        case .edge: (translation.width > canvasSize.width * 0.2 || velocity.width > 600) && velocity.width > -200
-        case .down: (translation.height > 100 || velocity.height > 700) && velocity.height > -200
-        }
-        if commit {
+    /// 从左边缘右滑时页面跟手缩小。
+    func pageDragChanged(_ translation: CGSize) {
+        guard pageDrag == .dragging else { return }
+        // 跟手时画面留在页面里，松手确认收起时才交给舞台。
+        let f = min(max(translation.width / max(canvasSize.width, 1), 0), 1)
+        drag = Drag(scale: 1 - 0.3 * f, offset: CGSize(width: max(translation.width, 0) * 0.55, height: translation.height * 0.25))
+    }
+
+    func pageDragEnded(distanceX: CGFloat, velocityX: CGFloat) {
+        let shouldCollapse = canDragPage && (distanceX > canvasSize.width * 0.2 || velocityX > 600) && velocityX > -200
+        guard pageDrag.finish(commit: shouldCollapse) else { return }
+        if shouldCollapse {
             collapse()
         } else {
             bounceBack()
+        }
+    }
+
+    /// 系统打断永远回弹，不用零位移模拟用户松手。
+    func pageDragCancelled() {
+        guard pageDrag.finish(commit: false) else { return }
+        bounceBack()
+    }
+
+    func pageSceneChanged(_ phase: ScenePhase) {
+        sceneActive = phase == .active
+        guard !sceneActive, pageDrag.interrupt() else { return }
+        generation += 1 // 失活时不等待动画完成，迟到的回弹回调也不能再收尾
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            settleExpanded()
         }
     }
 
@@ -305,14 +333,17 @@ final class VideoStage {
         withAnimation(Motion.component, completionCriteria: .logicallyComplete) {
             drag = .zero
         } completion: { [weak self] in
-            guard let self, generation == token else { return }
+            guard let self, generation == token, pageDrag == .returning else { return }
+            pageDrag = .idle
             settleExpanded()
         }
     }
 
+    var canDragMini: Bool { isMinimized && !isAnimating && !isClosing }
+
     /// 胶囊：上滑跟手展开，左右滑关闭
     func miniDragChanged(_ translation: CGSize) {
-        guard isMinimized, !isAnimating else { return }
+        guard canDragMini else { return }
         if miniAxis == nil {
             guard max(abs(translation.width), abs(translation.height)) > 10 else { return }
             miniAxis = abs(translation.width) > abs(translation.height) ? .horizontal : .vertical
@@ -325,7 +356,7 @@ final class VideoStage {
     }
 
     func miniDragEnded(_ translation: CGSize, velocity: CGSize) {
-        guard isMinimized, !isAnimating, !isClosing, let axis = miniAxis else { return }
+        guard canDragMini, let axis = miniAxis else { return }
         miniAxis = nil
         if axis == .horizontal {
             if abs(miniShift) > 110 || abs(velocity.width) > 800 {
@@ -338,6 +369,16 @@ final class VideoStage {
         } else {
             animate(Motion.component) { progress = 0 } done: {}
         }
+    }
+
+    /// 系统打断拖动时总是收回胶囊，即使已经越过松手提交的阈值。
+    func miniDragCancelled() {
+        guard canDragMini, miniAxis != nil else { return }
+        miniAxis = nil
+        animate(Motion.component) {
+            progress = 0
+            miniShift = 0
+        } done: {}
     }
 
     // MARK: 其它
@@ -607,6 +648,7 @@ struct StageView: View {
 }
 
 private struct StageCanvas: View {
+    @Environment(\.scenePhase) private var scenePhase
     let size: CGSize
     let insets: EdgeInsets
     let capsuleBottom: CGFloat
@@ -634,6 +676,7 @@ private struct StageCanvas: View {
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
         .allowsHitTesting(stage.model != nil && !stage.isClosing)
+        .onChange(of: scenePhase, initial: true) { _, phase in stage.pageSceneChanged(phase) }
         .onChange(of: size, initial: true) { _, value in stage.canvasSize = value }
     }
 
@@ -738,13 +781,16 @@ private struct StageEdgePan: UIGestureRecognizerRepresentable {
         let t = recognizer.translation(in: nil)
         let translation = CGSize(width: t.x, height: t.y)
         switch recognizer.state {
-        case .began, .changed:
-            stage.pageDragChanged(translation, kind: .edge)
+        case .began:
+            stage.pageDragBegan()
+            fallthrough
+        case .changed:
+            stage.pageDragChanged(translation)
         case .ended:
             let v = recognizer.velocity(in: nil)
-            stage.pageDragEnded(translation, velocity: CGSize(width: v.x, height: v.y), kind: .edge)
+            stage.pageDragEnded(distanceX: t.x, velocityX: v.x)
         case .cancelled, .failed:
-            stage.pageDragEnded(.zero, velocity: .zero, kind: .edge)
+            stage.pageDragCancelled()
         default:
             break
         }
